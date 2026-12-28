@@ -1,23 +1,23 @@
 name: Publish Simple Football
 
 on:
+  push:
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag that has the source zip parts"
-        required: true
-        type: string
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: false
+
+env:
+  ZIP_BASE: https://retro-bowl-reloaded-ptqwpr-preview.freebuff.site/dl
 
 jobs:
   build:
@@ -26,34 +26,56 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@v4
 
-      - name: Choose the release tag
-        id: pick
-        env:
-          EVENT_TAG: ${{ github.event.release.tag_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+      - name: Check for source files in the repository
+        id: src
         run: |
-          set -euo pipefail
-          TAG="${EVENT_TAG:-$INPUT_TAG}"
-          if [ -z "$TAG" ]; then
-            echo "No release tag given." >&2
-            exit 1
+          if [ -f index.html ]; then
+            echo "have=1" >> "$GITHUB_OUTPUT"
+            echo "The repository already has the source files."
+          else
+            echo "have=0" >> "$GITHUB_OUTPUT"
+            echo "The repository has no source files yet. Import them from the zip parts."
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Using release $TAG"
 
-      - name: Download the zip parts
+      - name: Download zip parts from the release (if any)
+        if: steps.src.outputs.have == '0'
+        id: rel
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.pick.outputs.tag }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          set -euo pipefail
-          mkdir -p dl site
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.zip" --dir dl
-          ls -lh dl
+          mkdir -p dl
+          n=0
+          if [ -n "$TAG" ] && gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.zip" --dir dl; then
+            n=$(find dl -maxdepth 1 -name "*.zip" | wc -l)
+          fi
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          echo "Release zip parts: $n"
 
-      - name: Unpack the site
+      - name: Download zip parts from the backup URL
+        if: steps.src.outputs.have == '0' && steps.rel.outputs.count != '8'
         run: |
           set -euo pipefail
+          rm -rf dl && mkdir -p dl
+          for name in \
+            simple-football-part-1-fields-d2.zip \
+            simple-football-part-2-fields-fbs.zip \
+            simple-football-part-3-fields-fcs.zip \
+            simple-football-part-4-sound-a.zip \
+            simple-football-part-5-sound-b.zip \
+            simple-football-part-6-game-packs.zip \
+            simple-football-part-7-js.zip \
+            simple-football-part-8-rest.zip ; do
+            echo "Get $name"
+            curl -fsSL --retry 6 --retry-delay 3 --retry-all-errors -o "dl/$name" "$ZIP_BASE/$name"
+          done
+          ls -l dl
+
+      - name: Unpack the source files
+        if: steps.src.outputs.have == '0'
+        run: |
+          set -euo pipefail
+          rm -rf site && mkdir -p site
           for z in dl/*.zip; do
             echo "Unpack $z"
             unzip -q -o "$z" -d site
@@ -63,11 +85,39 @@ jobs:
             mv site/simple-football/* site/
             rmdir site/simple-football
           fi
-          rm -rf site/.github
+          rm -rf site/.github site/.git
+          touch site/.nojekyll
+          sed -i 's#\.github/workflows/pages\.yml#.github/workflows/deploy.yml#g' site/README.md
+          test -f site/index.html
+          echo "Files: $(find site -type f | wc -l)"
+          du -sh site
+
+      - name: Add the source files to the repository
+        if: steps.src.outputs.have == '0'
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          cp -a site/* .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- . ':(exclude)site' ':(exclude)dl'
+          if git diff --cached --quiet; then
+            echo "Nothing to commit."
+          else
+            git commit -m "Import the Simple Football source files"
+            git push origin HEAD:main
+          fi
+
+      - name: Copy the source files from the repository
+        if: steps.src.outputs.have == '1'
+        run: |
+          set -euo pipefail
+          rm -rf site && mkdir -p site
+          git archive HEAD | tar -x -C site
+          rm -rf site/.github site/.git
           touch site/.nojekyll
           test -f site/index.html
           du -sh site
-          ls -la site
 
       - name: Set up Pages
         uses: actions/configure-pages@v5
